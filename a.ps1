@@ -322,10 +322,15 @@ while ($true) {
         if ($lastId) { $u += "&after=$lastId" }
         $msgs = @(Invoke-RestMethod $u -Headers $H)
 
-        $ids = @($msgs | ForEach-Object { [uint64]$_.id })
-        if ($ids.Count -gt 0) {
-            $max = ($ids | Measure-Object -Maximum).Maximum
-            if (-not $lastId -or $max -gt [uint64]$lastId) { $lastId = [string]$max }
+        # IDs are 19-digit snowflakes; Measure-Object turns them into Double and
+        # [string] then yields "1.58...E+18", which Discord rejects as after=.
+        if ($msgs.Count -gt 0) {
+            $max = [uint64]0
+            foreach ($x in $msgs) {
+                $idv = [uint64]$x.id
+                if ($idv -gt $max) { $max = $idv }
+            }
+            if (-not $lastId -or $max -gt [uint64]$lastId) { $lastId = $max.ToString() }
         }
 
         [array]::Reverse($msgs)
